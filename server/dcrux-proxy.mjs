@@ -26,8 +26,18 @@ const cfg = {
   port: Number(env.PORT || 8787),
   host: env.HOST || '127.0.0.1',
   apiKey: env.ANTHROPIC_API_KEY || '',
+  geminiKey: env.GEMINI_API_KEY || '',
+  provider: (env.DCRUX_PROVIDER || (env.GEMINI_API_KEY ? 'gemini' : 'anthropic')).toLowerCase(),
   appSecret: env.DCRUX_APP_SECRET || '',
   models: (env.DCRUX_MODELS || 'claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5').split(',').map(s => s.trim()).filter(Boolean),
+  // Maps exposed app model IDs (e.g. claude-opus-5-5) to Gemini models so existing apps work without rebuilding.
+  geminiModelMap: Object.fromEntries(
+    (env.DCRUX_GEMINI_MODELS || 'claude-opus-5-5=gemini-pro-latest,claude-sonnet-5-5=gemini-3.8-flash,claude-haiku-5-5=gemini-3.5-flash-lite')
+      .split(',').map(s => s.trim()).filter(Boolean).map(pair => {
+        const i = pair.indexOf('=');
+        return i > 0 ? [pair.slice(0, i).trim(), pair.slice(i + 1).trim()] : [pair, pair];
+      })
+  ),
   maxTokens: Number(env.DCRUX_MAX_TOKENS || 32000),
   // Room for the photographed pages of one handwritten answer (up to 8 pictures).
   maxBody: Number(env.DCRUX_MAX_BODY_BYTES || 12_000_000),
@@ -77,9 +87,14 @@ const cfg = {
   feedbackPerAddress: Number(env.DCRUX_FEEDBACK_ADDRESS_DAILY || 10),
   feedbackDaily: Number(env.DCRUX_FEEDBACK_DAILY || 40),
   upstream: env.DCRUX_UPSTREAM || 'https://api.anthropic.com',
+  geminiUpstream: env.DCRUX_GEMINI_UPSTREAM || 'https://generativelanguage.googleapis.com',
 };
-if (!cfg.apiKey || !cfg.appSecret) {
-  console.error('ANTHROPIC_API_KEY and DCRUX_APP_SECRET must be set');
+if (!['anthropic', 'gemini'].includes(cfg.provider)) {
+  console.error('DCRUX_PROVIDER must be "anthropic" or "gemini"');
+  process.exit(1);
+}
+if ((cfg.provider === 'gemini' ? !cfg.geminiKey : !cfg.apiKey) || !cfg.appSecret) {
+  console.error('GEMINI_API_KEY (or ANTHROPIC_API_KEY) and DCRUX_APP_SECRET must be set');
   process.exit(1);
 }
 
@@ -164,8 +179,8 @@ function addressOf(req) {
 // Connections to the API stay open between requests, which saves a TLS handshake on each one.
 const agents = { 'https:': new https.Agent({ keepAlive: true, maxSockets: 256, maxFreeSockets: 32 }), 'http:': new http.Agent({ keepAlive: true, maxSockets: 256 }) };
 
-function upstreamRequest(method, path, headers, body, onResponse, onError) {
-  const u = new URL(cfg.upstream + path);
+function upstreamRequest(method, path, headers, body, onResponse, onError, baseUrl = cfg.upstream) {
+  const u = new URL(baseUrl + path);
   const lib = u.protocol === 'http:' ? http : https;
   const up = lib.request({ method, hostname: u.hostname, port: u.port || undefined, path: u.pathname + u.search, headers, agent: agents[u.protocol] }, onResponse);
   up.on('error', onError);
@@ -173,6 +188,214 @@ function upstreamRequest(method, path, headers, body, onResponse, onError) {
   if (body) up.write(body);
   up.end();
   return up;
+}
+
+// ---- Gemini Developer API adapter (keeps existing Anthropic-speaking apps working) ----
+function resolveGeminiModel(modelId) {
+  return cfg.geminiModelMap[modelId] || modelId;
+}
+
+function geminiModelsBody() {
+  const data = cfg.models.map(id => {
+    const target = resolveGeminiModel(id);
+    return {
+      id,
+      display_name: target,
+      max_tokens: cfg.maxTokens,
+      capabilities: {
+        structured_outputs: { supported: true },
+        effort: {
+          low: { supported: true },
+          medium: { supported: true },
+          high: { supported: true },
+          xhigh: { supported: false },
+          max: { supported: false },
+        },
+      },
+      allowed_fallback_models: [],
+    };
+  });
+  return JSON.stringify({ data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null });
+}
+
+function anthropicToGemini(json) {
+  const contents = json.messages.map(m => {
+    const role = m.role === 'assistant' ? 'model' : 'user';
+    const parts = [];
+    if (typeof m.content === 'string') {
+      parts.push({ text: m.content });
+    } else {
+      for (const b of m.content) {
+        if (b.type === 'text') parts.push({ text: b.text });
+        else if (b.type === 'image') parts.push({ inlineData: { mimeType: b.source.media_type, data: b.source.data } });
+      }
+    }
+    return { role, parts };
+  });
+  const generationConfig = { maxOutputTokens: Math.min(Number(json.max_tokens) || 1024, cfg.maxTokens) };
+  if (json.output_config?.format?.type === 'json_schema' && json.output_config.format.schema) {
+    generationConfig.responseMimeType = 'application/json';
+    generationConfig.responseJsonSchema = json.output_config.format.schema;
+  }
+  if (json.thinking !== undefined) {
+    generationConfig.thinkingConfig = { includeThoughts: true };
+  }
+  const req = { contents, generationConfig };
+  if (json.system) req.systemInstruction = { parts: [{ text: json.system }] };
+  if (json.tools?.some(t => t.name === 'web_search')) req.tools = [{ google_search: {} }];
+  return req;
+}
+
+function mapGeminiStopReason(reason) {
+  if (!reason) return null;
+  if (reason === 'STOP') return 'end_turn';
+  if (reason === 'MAX_TOKENS') return 'max_tokens';
+  if (['SAFETY', 'RECITATION', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII'].includes(reason)) return 'refusal';
+  return 'end_turn';
+}
+
+function sseWrite(res, event, data) {
+  if (!res.writableEnded && !res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function forwardGeminiStream(res, json, outBytes, dk, log) {
+  const targetModel = resolveGeminiModel(json.model);
+  const gBody = Buffer.from(JSON.stringify(anthropicToGemini(json)));
+  const headers = { 'x-goog-api-key': cfg.geminiKey, 'content-type': 'application/json', 'content-length': gBody.length };
+  let callerGone = false;
+  const up = upstreamRequest('POST', `/v1beta/models/${encodeURIComponent(targetModel)}:streamGenerateContent?alt=sse`, headers, gBody, upRes => {
+    if (upRes.statusCode !== 200) {
+      const chunks = [];
+      upRes.on('data', c => chunks.push(c));
+      upRes.on('end', () => {
+        const sc = upRes.statusCode || 502;
+        if (sc === 401 || sc === 402 || sc === 403) {
+          send(res, 502, 'api_error', 'The AI service is not available right now.');
+          return log(502, `gemini upstream ${sc} ${targetModel}`);
+        }
+        if (sc === 429) {
+          const extra = upRes.headers['retry-after'] ? { 'retry-after': upRes.headers['retry-after'] } : {};
+          send(res, 429, 'rate_limit_error', 'Rate limit reached. Try again in a little while.', extra);
+          return log(429, `gemini upstream 429 ${targetModel}`);
+        }
+        if (sc === 404) {
+          send(res, 404, 'not_found_error', 'That model is not available through this service.');
+          return log(404, `gemini upstream 404 ${targetModel}`);
+        }
+        if (sc === 400) {
+          let msg = 'The request was not accepted.';
+          try { const e = JSON.parse(Buffer.concat(chunks).toString('utf8')); if (e?.error?.message) msg = String(e.error.message).slice(0, 200); } catch { /* ignore */ }
+          send(res, 400, 'invalid_request_error', msg);
+          return log(400, `gemini upstream 400 ${targetModel}`);
+        }
+        send(res, 502, 'api_error', 'The AI service is not available right now.');
+        log(502, `gemini upstream ${sc} ${targetModel}`);
+      });
+      return;
+    }
+
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-accel-buffering': 'no',
+      'x-content-type-options': 'nosniff',
+    });
+    const msgId = 'msg_' + crypto.randomBytes(12).toString('hex');
+    sseWrite(res, 'message_start', {
+      type: 'message_start',
+      message: { id: msgId, type: 'message', role: 'assistant', model: json.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } },
+    });
+
+    let buf = '';
+    let blockIdx = -1;
+    let openType = null; // 'text' | 'thinking' | null
+    let searchEmitted = false;
+    let stopReason = null;
+    let outputTokens = 0;
+    const seenUrls = new Set();
+
+    const closeBlock = () => {
+      if (openType !== null) {
+        sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: blockIdx });
+        openType = null;
+      }
+    };
+    const openBlock = type => {
+      if (openType === type) return;
+      closeBlock();
+      blockIdx++;
+      openType = type;
+      const block = type === 'thinking' ? { type: 'thinking', thinking: '' } : { type: 'text', text: '' };
+      sseWrite(res, 'content_block_start', { type: 'content_block_start', index: blockIdx, content_block: block });
+    };
+
+    const handleLine = rawLine => {
+      const line = rawLine.replace(/\r$/, '');
+      if (!line.startsWith('data:')) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+      let ev;
+      try { ev = JSON.parse(payload); } catch { return; }
+      if (ev.usageMetadata?.candidatesTokenCount) outputTokens = ev.usageMetadata.candidatesTokenCount;
+      const cand = ev.candidates?.[0];
+      if (!cand) return;
+      const chunks = cand.groundingMetadata?.groundingChunks;
+      if (Array.isArray(chunks) && chunks.length) {
+        if (!searchEmitted) {
+          searchEmitted = true;
+          closeBlock();
+          blockIdx++;
+          sseWrite(res, 'content_block_start', { type: 'content_block_start', index: blockIdx, content_block: { type: 'server_tool_use', id: 'ws_0', name: 'web_search', input: {} } });
+          sseWrite(res, 'content_block_stop', { type: 'content_block_stop', index: blockIdx });
+        }
+        for (const ch of chunks) {
+          const uri = ch?.web?.uri;
+          if (typeof uri === 'string' && uri.startsWith('http') && !seenUrls.has(uri) && seenUrls.size < 6) {
+            seenUrls.add(uri);
+            openBlock('text');
+            sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'citations_delta', citation: { url: uri, title: ch.web.title || uri } } });
+          }
+        }
+      }
+      const parts = cand.content?.parts;
+      if (Array.isArray(parts)) {
+        for (const p of parts) {
+          if (typeof p?.text !== 'string' || !p.text.length) continue;
+          if (p.thought === true) {
+            openBlock('thinking');
+            sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'thinking_delta', thinking: p.text } });
+          } else {
+            openBlock('text');
+            sseWrite(res, 'content_block_delta', { type: 'content_block_delta', index: blockIdx, delta: { type: 'text_delta', text: p.text } });
+          }
+        }
+      }
+      if (cand.finishReason) stopReason = mapGeminiStopReason(cand.finishReason) || stopReason;
+    };
+
+    upRes.setEncoding('utf8');
+    upRes.on('data', chunk => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        handleLine(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+      }
+    });
+    upRes.on('end', () => {
+      if (buf.trim()) handleLine(buf);
+      closeBlock();
+      sseWrite(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stopReason || 'end_turn', stop_sequence: null }, usage: { output_tokens: outputTokens } });
+      sseWrite(res, 'message_stop', { type: 'message_stop' });
+      res.end();
+      log(200, `${dk} ${json.model}->${targetModel} in=${outBytes}`);
+    });
+  }, () => {
+    if (callerGone) return log(499, `${dk} caller closed the connection`);
+    if (!res.headersSent) send(res, 502, 'api_error', 'The AI service is not available right now.'); else res.destroy();
+    log(502, `gemini upstream error ${targetModel}`);
+  }, cfg.geminiUpstream);
+  res.on('close', () => { if (!res.writableEnded) { callerGone = true; up.destroy(); } });
 }
 
 let modelsCache = { at: 0, body: null };
@@ -370,6 +593,12 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && url.pathname === '/v1/models') {
       if (!checkCaller(req, Buffer.alloc(0))) { send(res, 401, 'authentication_error', 'Unrecognised client.'); return log(401); }
+      if (cfg.provider === 'gemini') {
+        const body = geminiModelsBody();
+        res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+        res.end(body);
+        return log(200, 'gemini');
+      }
       if (modelsCache.body && Date.now() - modelsCache.at < 3_600_000) {
         res.writeHead(200, { 'content-type': 'application/json' }); res.end(modelsCache.body); return log(200, 'cached');
       }
@@ -630,6 +859,9 @@ const server = http.createServer(async (req, res) => {
       counters.overall++; counters.devices[dk] = (counters.devices[dk] || 0) + 1; counters.addresses[ak] = (counters.addresses[ak] || 0) + 1;
 
       const out = Buffer.from(JSON.stringify(json));
+      if (cfg.provider === 'gemini') {
+        return forwardGeminiStream(res, json, out.length, dk, log);
+      }
       const headers = {
         'x-api-key': cfg.apiKey, 'content-type': 'application/json', 'content-length': out.length,
         'anthropic-version': /^\d{4}-\d{2}-\d{2}$/.test(String(req.headers['anthropic-version'])) ? req.headers['anthropic-version'] : '2026-10-21',
@@ -666,5 +898,5 @@ const server = http.createServer(async (req, res) => {
 
 server.requestTimeout = 0;
 server.headersTimeout = 30_000;
-server.listen(cfg.port, cfg.host, () => console.log(`dcrux-proxy on ${cfg.host}:${cfg.port} · models ${cfg.models.join(', ')} · daily ${cfg.perDevice}/device ${cfg.perAddress}/address ${cfg.overall} overall · ${cfg.concurrent} at once per device · body ${cfg.maxBody} bytes`));
+server.listen(cfg.port, cfg.host, () => console.log(`dcrux-proxy on ${cfg.host}:${cfg.port} · provider ${cfg.provider} · models ${cfg.models.join(', ')} · daily ${cfg.perDevice}/device ${cfg.perAddress}/address ${cfg.overall} overall · ${cfg.concurrent} at once per device · body ${cfg.maxBody} bytes`));
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { save(); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); });

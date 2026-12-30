@@ -77,7 +77,11 @@ that log would otherwise record addresses and paths.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ANTHROPIC_API_KEY` | required | The key the relay calls the API with |
+| `ANTHROPIC_API_KEY` | required (or `GEMINI_API_KEY`) | The Anthropic key the relay calls the API with |
+| `GEMINI_API_KEY` | optional | Use the Google Gemini Developer API instead of Anthropic (keeps the key server-side and translates requests/streams to the app's format) |
+| `DCRUX_PROVIDER` | auto | `gemini` (default when `GEMINI_API_KEY` is set) or `anthropic` |
+| `DCRUX_GEMINI_MODELS` | `claude-opus-5-5=gemini-pro-latest,claude-sonnet-5-5=gemini-3.8-flash,claude-haiku-5-5=gemini-3.5-flash-lite` | Comma-separated `exposed-id=gemini-model` mapping so existing installed apps keep working without rebuilding |
+| `DCRUX_GEMINI_UPSTREAM` | `https://generativelanguage.googleapis.com` | Base URL for the Gemini Developer API |
 | `DCRUX_APP_SECRET` | required | Shared with the app build (`secrets.properties`) |
 | `PORT`, `HOST` | `8787`, `127.0.0.1` | Where it listens; put nginx or another TLS front in front |
 | `DCRUX_MODELS` | opus-5-5, sonnet-5-5, haiku-5-5 | Comma-separated allow-list |
@@ -112,6 +116,12 @@ Days are counted in India time.
 
 ```bash
 ANTHROPIC_API_KEY=sk-ant-... DCRUX_APP_SECRET=... node dcrux-proxy.mjs
+```
+
+Or with Gemini:
+
+```bash
+GEMINI_API_KEY=... DCRUX_APP_SECRET=... node dcrux-proxy.mjs
 ```
 
 Node 18 or newer, no dependencies. The TLS front must allow request bodies as large as
