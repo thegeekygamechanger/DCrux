@@ -67,13 +67,13 @@ class AiRepo(private val g: Graph) {
      * Auto: start with the default model and move down the list when one is unavailable,
      * rate-limited or overloaded. Manual: only the model picked in Settings.
      */
-    private suspend fun <T> withModel(block: suspend (String, ModelInfo) -> T): T {
+    private suspend fun <T> withModel(preferredOrder: List<String> = AUTO_ORDER, block: suspend (String, ModelInfo) -> T): T {
         g.platform.aiWorkBegin()
         try {
             var attempt = 0
             while (true) {
                 try {
-                    return withModelOnce(block)
+                    return withModelOnce(preferredOrder, block)
                 } catch (e: ClaudeException) {
                     // A dropped connection (app switched, network blip) is worth trying again.
                     if (e.kind != ClaudeException.Kind.NETWORK || attempt >= 2) throw e
@@ -86,13 +86,13 @@ class AiRepo(private val g: Graph) {
         }
     }
 
-    private suspend fun <T> withModelOnce(block: suspend (String, ModelInfo) -> T): T {
+    private suspend fun <T> withModelOnce(preferredOrder: List<String>, block: suspend (String, ModelInfo) -> T): T {
         val key = g.apiKey() ?: throw ClaudeException(ClaudeException.Kind.NO_KEY, "no key")
         val s = g.prefs.get()
         val models = s.models.ifEmpty { refreshModels(key) }
         if (models.isEmpty()) throw ClaudeException(ClaudeException.Kind.NOT_FOUND, "No models available")
         val chain = if (s.autoModel) {
-            AUTO_ORDER.mapNotNull { id -> models.firstOrNull { it.id == id } }.ifEmpty { models.take(2) }
+            preferredOrder.mapNotNull { id -> models.firstOrNull { it.id == id } }.ifEmpty { models.take(2) }
         } else {
             listOf(models.firstOrNull { it.id == s.modelId } ?: models.first())
         }
@@ -352,7 +352,7 @@ class AiRepo(private val g: Graph) {
         val bySubject = subject.isNotBlank()
         val (news, videos) = if (bySubject) weekOfItems(s) else {
             val from = Dates.dayStart(day)
-            g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 60) to g.db.videos().summarisedBetween(from, from + 86_400_000L).take(4)
+            g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 40) to g.db.videos().summarisedBetween(from, from + 86_400_000L).take(3)
         }
         if (!bySubject && news.size + videos.size < 3) throw IllegalStateException("Not enough synced news for ${Dates.prettyDay(day)} yet. Refresh and try again.")
         val style = when (difficulty) {
@@ -378,16 +378,16 @@ class AiRepo(private val g: Graph) {
             news.forEach { n ->
                 append("id: ").append(n.id).append("\nsource: ").append(Sources.byId(s, n.sourceId)?.name ?: n.sourceId)
                 append("\nheadline: ").append(n.title)
-                if (n.snippet.isNotBlank()) append("\nsnippet: ").append(n.snippet)
+                if (n.snippet.isNotBlank()) append("\nsnippet: ").append(n.snippet.take(260))
                 append("\n\n")
             }
             videos.forEach { v ->
                 append("id: ").append(v.id).append("\nsource: video summary\nheadline: ").append(v.title)
-                append("\nsnippet: ").append((v.detailed ?: v.summary).orEmpty().take(2500)).append("\n\n")
+                append("\nsnippet: ").append((v.detailed ?: v.summary).orEmpty().take(1200)).append("\n\n")
             }
         }
-        val out = withModel { apiKey, model ->
-            decode<QuizOut>(g.claude.complete(apiKey, model, SYSTEM, user, schema(QUIZ_SCHEMA), effort = "low", maxTokens = 32000).text)
+        val out = withModel(FAST_ORDER) { apiKey, model ->
+            decode<QuizOut>(g.claude.complete(apiKey, model, SYSTEM, user, schema(QUIZ_SCHEMA), effort = "low", maxTokens = 16000).text)
         }
         val byId = news.associateBy { it.id }
         val vById = videos.associateBy { it.id }
@@ -422,7 +422,7 @@ class AiRepo(private val g: Graph) {
     suspend fun generateMains(day: String, exam: String, difficulty: String, count: Int, marks: Int, subject: String = ""): List<MainsQuestion> {
         val s = g.prefs.get()
         val bySubject = subject.isNotBlank()
-        val news = if (bySubject) weekOfItems(s).first else g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 60)
+        val news = if (bySubject) weekOfItems(s).first.take(40) else g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 40)
         if (!bySubject && news.size < 3) throw IllegalStateException("Not enough synced news for ${Dates.prettyDay(day)} yet. Pull down on Crux to sync and try again.")
         val words = wordsFor(marks)
         val style = when (difficulty) {
@@ -450,12 +450,12 @@ class AiRepo(private val g: Graph) {
             news.forEach { n ->
                 append("id: ").append(n.id).append("\nsource: ").append(Sources.byId(s, n.sourceId)?.name ?: n.sourceId)
                 append("\nheadline: ").append(n.title)
-                if (n.snippet.isNotBlank()) append("\nsnippet: ").append(n.snippet)
+                if (n.snippet.isNotBlank()) append("\nsnippet: ").append(n.snippet.take(260))
                 append("\n\n")
             }
         }
-        val out = withModel { apiKey, model ->
-            decode<MainsOut>(g.claude.complete(apiKey, model, SYSTEM, user, schema(MAINS_Q_SCHEMA), effort = "low", maxTokens = 12000).text)
+        val out = withModel(FAST_ORDER) { apiKey, model ->
+            decode<MainsOut>(g.claude.complete(apiKey, model, SYSTEM, user, schema(MAINS_Q_SCHEMA), effort = "low", maxTokens = 8000).text)
         }
         val byId = news.associateBy { it.id }
         val questions = out.questions.filter { it.question.isNotBlank() }.map { q ->
@@ -771,8 +771,10 @@ class AiRepo(private val g: Graph) {
     }
 
     companion object {
-        /** Default first, then progressively lighter models. */
-        val AUTO_ORDER = listOf("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+        /** Default first (balanced & fast), then lighter fallback, then heaviest. */
+        val AUTO_ORDER = listOf("claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5")
+        /** Fast order for Prelims/Mains question set generation so sets finish in seconds. */
+        val FAST_ORDER = listOf("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
 
         /**
          * One rubric for every score in the app, so 70 means the same thing on a video and on a headline.

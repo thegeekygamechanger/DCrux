@@ -421,7 +421,13 @@ fun SettingsScreen(settings: Settings, asTab: Boolean = false) {
 
             item("ai") {
                 SettingsGroup("Crux AI") {
-                Section("Model and language", Icons.Rounded.Psychology, (if (settings.autoModel) "Automatic model" else settings.modelId.removePrefix("claude-").ifBlank { "Chosen model" }) + " · " + settings.language, openSection == "claude", { openSection = if (openSection == "claude") "" else "claude" }) {
+                val tierLabel = when {
+                    settings.autoModel -> "Auto"
+                    settings.modelId.contains("opus", true) -> "High"
+                    settings.modelId.contains("haiku", true) -> "Low"
+                    else -> "Medium"
+                }
+                Section("AI mode and language", Icons.Rounded.Psychology, "$tierLabel · ${settings.language}", openSection == "claude", { openSection = if (openSection == "claude") "" else "claude" }) {
                     // A build that ships with its own key shows no key controls at all.
                     if (!g.hasBuiltInKey) {
                     Column(Modifier.padding(horizontal = 18.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -488,30 +494,38 @@ fun SettingsScreen(settings: Settings, asTab: Boolean = false) {
                         }
                     }
                     }
-                    SwitchRow(
-                        "Choose the model automatically",
-                        "Starts with the strongest model and steps down when one is busy or unavailable",
-                        settings.autoModel,
-                    ) { scope.launch { g.prefs.setAutoModel(it) } }
-                    AnimatedVisibility(!settings.autoModel) {
-                        Column {
-                            Label("Model")
-                            if (settings.models.isEmpty()) {
-                                Text("The list of models loads the first time the AI is used.", Modifier.padding(horizontal = 18.dp, vertical = 6.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                androidx.compose.runtime.LaunchedEffect(Unit) { runCatching { g.ai.refreshModels() } }
-                            }
-                            val current = settings.modelId.ifBlank { settings.models.firstOrNull()?.id.orEmpty() }
-                            settings.models.forEach { m ->
-                                Row(
-                                    Modifier.fillMaxWidth().clickable { scope.launch { g.prefs.setModelId(m.id) } }.padding(horizontal = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    RadioButton(selected = m.id == current, onClick = { scope.launch { g.prefs.setModelId(m.id) } })
-                                    Column {
-                                        Text(m.name.removePrefix("Claude "), style = MaterialTheme.typography.titleSmall)
-                                        Text(m.id, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
+                    Label("Quality mode")
+                    val tiers = listOf(
+                        Triple("auto", "Auto", "Balanced speed and quality; picks the best tier automatically"),
+                        Triple("claude-opus-5-5", "High", "Deepest reasoning for detailed notes and evaluations"),
+                        Triple("claude-sonnet-5-5", "Medium", "Fast and well-balanced for everyday study"),
+                        Triple("claude-haiku-5-5", "Low", "Fastest replies and quick question sets"),
+                    )
+                    val selectedTier = when {
+                        settings.autoModel -> "auto"
+                        settings.modelId.contains("opus", true) -> "claude-opus-5-5"
+                        settings.modelId.contains("haiku", true) -> "claude-haiku-5-5"
+                        else -> "claude-sonnet-5-5"
+                    }
+                    tiers.forEach { (id, title, desc) ->
+                        val choose: () -> Unit = {
+                            scope.launch {
+                                if (id == "auto") {
+                                    g.prefs.setAutoModel(true)
+                                } else {
+                                    g.prefs.setAutoModel(false)
+                                    g.prefs.setModelId(id)
                                 }
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth().clickable(onClick = choose).padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(selected = selectedTier == id, onClick = choose)
+                            Column(Modifier.padding(end = 12.dp)) {
+                                Text(title, style = MaterialTheme.typography.titleSmall)
+                                Text(desc, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
                     }

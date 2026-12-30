@@ -196,29 +196,31 @@ function resolveGeminiModel(modelId) {
 }
 
 function geminiModelsBody() {
-  const data = cfg.models.map(id => {
-    const target = resolveGeminiModel(id);
-    return {
-      id,
-      display_name: target,
-      max_tokens: cfg.maxTokens,
-      capabilities: {
-        structured_outputs: { supported: true },
-        effort: {
-          low: { supported: true },
-          medium: { supported: true },
-          high: { supported: true },
-          xhigh: { supported: false },
-          max: { supported: false },
-        },
+  const labels = {
+    'claude-opus-5-5': 'High',
+    'claude-sonnet-5-5': 'Medium',
+    'claude-haiku-5-5': 'Low',
+  };
+  const data = cfg.models.map(id => ({
+    id,
+    display_name: labels[id] || 'Standard',
+    max_tokens: cfg.maxTokens,
+    capabilities: {
+      structured_outputs: { supported: true },
+      effort: {
+        low: { supported: true },
+        medium: { supported: true },
+        high: { supported: true },
+        xhigh: { supported: false },
+        max: { supported: false },
       },
-      allowed_fallback_models: [],
-    };
-  });
+    },
+    allowed_fallback_models: [],
+  }));
   return JSON.stringify({ data, has_more: false, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null });
 }
 
-function anthropicToGemini(json) {
+function anthropicToGemini(json, targetModel = '') {
   const contents = json.messages.map(m => {
     const role = m.role === 'assistant' ? 'model' : 'user';
     const parts = [];
@@ -239,6 +241,10 @@ function anthropicToGemini(json) {
   }
   if (json.thinking !== undefined) {
     generationConfig.thinkingConfig = { includeThoughts: true };
+  } else if (json.output_config?.effort === 'low' && !targetModel.includes('pro') && !targetModel.includes('flash-lite')) {
+    // Avoid spending 1,500-2,000 hidden thinking tokens on fast tasks (tests, notes, scores).
+    // (flash-lite already has zero thinking and rejects thinkingBudget: 0.)
+    generationConfig.thinkingConfig = { thinkingBudget: 0 };
   }
   const req = { contents, generationConfig };
   if (json.system) req.systemInstruction = { parts: [{ text: json.system }] };
@@ -260,7 +266,7 @@ function sseWrite(res, event, data) {
 
 function forwardGeminiStream(res, json, outBytes, dk, log) {
   const targetModel = resolveGeminiModel(json.model);
-  const gBody = Buffer.from(JSON.stringify(anthropicToGemini(json)));
+  const gBody = Buffer.from(JSON.stringify(anthropicToGemini(json, targetModel)));
   const headers = { 'x-goog-api-key': cfg.geminiKey, 'content-type': 'application/json', 'content-length': gBody.length };
   let callerGone = false;
   const up = upstreamRequest('POST', `/v1beta/models/${encodeURIComponent(targetModel)}:streamGenerateContent?alt=sse`, headers, gBody, upRes => {
@@ -587,8 +593,8 @@ const server = http.createServer(async (req, res) => {
   const shownPath = url.pathname.replace(/\/sync\/[0-9a-f]{64}/, '/sync/-').replace(/\/pair\/[0-9a-f]{3}/, '/pair/-');
   const log = (status, note = '') => console.log(`${new Date().toISOString()} ${req.method} ${shownPath} ${status} ${Date.now() - started}ms ${note}`);
   try {
-    if (req.method === 'GET' && url.pathname === '/health') {
-      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); return;
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end(req.method === 'HEAD' ? undefined : '{"ok":true}'); return;
     }
 
     if (req.method === 'GET' && url.pathname === '/v1/models') {
