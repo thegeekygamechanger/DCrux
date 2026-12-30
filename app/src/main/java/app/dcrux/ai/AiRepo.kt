@@ -401,7 +401,8 @@ class AiRepo(private val g: Graph) {
             } else append("- Every question is anchored to exactly one item below; put that item's id in source_id.\n")
             append("- Everything about the news itself must come from that item's text. You may connect it to well-established static syllabus knowledge (constitutional provisions, institutions, geography, basic economics) only where you are certain of it.\n")
             append("- Never ask for a detail the item does not give. If an item is too thin for a fair question, skip it.\n")
-            append("- Exactly 4 options, exactly one correct; answer_index is 0-3. Spread the correct option across positions.\n")
+            append("- Exactly 4 options, exactly one correct; answer_index is 0-3. Spread the correct option across positions. Do NOT prefix options with A), B), (a), etc.\n")
+            append("- FORMATTING: Put each numbered statement (1., 2., 3.), Assertion (A): / Reason (R):, Statement-I: / Statement-II:, and the closing question (e.g. \"Which of the statements given above is/are correct?\") on its own newline (\\n) so questions never merge into one paragraph.\n")
             append("- explanation: 2-3 sentences on why the answer is right. topic: the syllabus area in a few words.\n")
             append("- relevance: a whole number 0-100 for how much this question's theme matters for ").append(exam).append(". ").append(Q_SCORING).append("\n")
             append("- Write in ").append(s.language).append(".\n")
@@ -497,7 +498,7 @@ class AiRepo(private val g: Graph) {
             }
             append("- Frame it the way that exam does: the news is the peg, the question tests the underlying syllabus theme (so a student who knows the subject can answer without having read the article). Do not ask for a detail only the article contains.\n")
             append("- Never state as fact in the question anything the item does not say.\n")
-            append("- One directive word per question. demand: one line saying exactly what that directive requires here (for example \"Give both sides and reach a reasoned view\").\n")
+            append("- One directive word per question. Put sub-parts ((a), (b) or 1., 2.) on separate newlines (\\n) so multi-part questions are easy to read. demand: one line saying exactly what that directive requires here (for example \"Give both sides and reach a reasoned view\").\n")
             append("- paper: the paper of this exam's Mains it belongs to (for UPSC CSE: GS1, GS2, GS3 or GS4; otherwise that exam's own paper name). topic: the syllabus area in a few words.\n")
             append("- relevance: a whole number 0-100 for how much this theme matters for ").append(exam).append(" Mains. ").append(Q_SCORING).append('\n')
             append("- Write in ").append(s.language).append(".\n")

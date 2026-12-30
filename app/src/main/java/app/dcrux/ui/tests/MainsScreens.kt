@@ -239,7 +239,7 @@ fun MainsRunScreen() {
                             if (q.paper.isNotBlank()) Tag(q.paper)
                             ScoreTag(q.relevance)
                         }
-                        Text(q.q, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
+                        FormattedQuestion(q.q)
                         if (q.topic.isNotBlank()) Text(q.topic, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         if (q.demand.isNotBlank()) Row {
                             Icon(Icons.Rounded.Lightbulb, null, Modifier.size(16.dp).padding(top = 2.dp), tint = MaterialTheme.colorScheme.primary)
@@ -451,7 +451,7 @@ fun MainsAnswerCard(index: Int, a: MainsAnswer) {
                 if (q.paper.isNotBlank()) Tag(q.paper)
                 ScoreTag(q.relevance)
             }
-            Text(q.q, style = MaterialTheme.typography.titleSmall)
+            FormattedQuestion(q.q, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium))
 
             if (e == null) {
                 Text(a.note.ifBlank { "Not attempted" } + ". 0 of ${q.marks} marks.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)

@@ -698,10 +698,11 @@ fun TestRunScreen(screen: Screen.TestRun) {
                             ScoreTag(q.relevance)
                         }
                         Spacer(Modifier.height(10.dp))
-                        Text(q.q, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
+                        FormattedQuestion(q.q)
                     }
                 }
-                q.options.forEachIndexed { j, option ->
+                q.options.forEachIndexed { j, rawOption ->
+                    val option = QuestionFormatter.cleanOption(rawOption)
                     val selected = answers[i] == j
                     val bg by animateColorAsState(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow, label = "opt")
                     val scale by animateFloatAsState(if (selected) 1f else 0.98f, spring(dampingRatio = 0.5f, stiffness = 500f), label = "optS")
@@ -888,8 +889,9 @@ fun TestReviewScreen(screen: Screen.TestReview) {
                             if (q.topic.isNotBlank()) Tag(q.topic, Modifier.weight(1f, fill = false))
                             ScoreTag(q.relevance)
                         }
-                        Text(q.q, style = MaterialTheme.typography.titleSmall)
-                        q.options.forEachIndexed { j, o ->
+                        FormattedQuestion(q.q, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium))
+                        q.options.forEachIndexed { j, rawO ->
+                            val o = QuestionFormatter.cleanOption(rawO)
                             val bg = when { j == q.answer -> x.high; j == given -> MaterialTheme.colorScheme.errorContainer; else -> Color.Transparent }
                             val fg = when { j == q.answer -> x.onHigh; j == given -> MaterialTheme.colorScheme.onErrorContainer; else -> MaterialTheme.colorScheme.onSurface }
                             Text("${'A' + j})  $o", color = fg, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(bg).padding(horizontal = 10.dp, vertical = 6.dp))

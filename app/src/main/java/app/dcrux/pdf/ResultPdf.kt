@@ -145,7 +145,7 @@ object ResultPdf {
             val q = a.question
             val e = a.eval
             block(listOf(
-                piece("Q${i + 1}.  ${q.q}", qPaint, after = 4f),
+                piece("Q${i + 1}.  ${app.dcrux.ui.tests.QuestionFormatter.formatPlain(q.q)}", qPaint, after = 4f),
                 piece(listOf("${q.marks} marks", "${q.words} words", q.paper, q.topic, if (q.relevance >= 0) "relevance ${q.relevance}/100" else "").filter { it.isNotBlank() }.joinToString("  ·  "), ePaint, after = 6f),
             ))
             if (questionsOnly) {
@@ -199,10 +199,11 @@ object ResultPdf {
             y += 14f
         }
         r.questions.forEachIndexed { i, q ->
+            val formattedQ = app.dcrux.ui.tests.QuestionFormatter.formatPlain(q.q)
             if (questionsOnly) {
                 block(
-                    listOf(piece("Q${i + 1}.  ${q.q}", qPaint, after = 6f)) +
-                        q.options.mapIndexed { j, o -> piece("${'A' + j})  $o", oPaint, indent = 14f, after = 4f) } +
+                    listOf(piece("Q${i + 1}.  $formattedQ", qPaint, after = 6f)) +
+                        q.options.mapIndexed { j, o -> piece("${'A' + j})  ${app.dcrux.ui.tests.QuestionFormatter.cleanOption(o)}", oPaint, indent = 14f, after = 4f) } +
                         listOf(
                             piece(listOf(q.topic, if (q.relevance >= 0) "Relevance ${q.relevance}/100" else "").filter { it.isNotBlank() }.joinToString("  ·  "), ePaint, indent = 14f, after = 3f),
                         )
@@ -212,14 +213,14 @@ object ResultPdf {
                 val yours = if (given in q.options.indices) "${'A' + given}" else "not answered"
                 val verdict = paint(f.semi, 10f, if (given == q.answer) Color.rgb(0, 110, 60) else Color.rgb(170, 30, 30))
                 block(
-                    listOf(piece("Q${i + 1}.  ${q.q}", qPaint, after = 6f)) +
+                    listOf(piece("Q${i + 1}.  $formattedQ", qPaint, after = 6f)) +
                         q.options.mapIndexed { j, o ->
                             val mark = when {
                                 j == q.answer -> Color.rgb(205, 242, 219)
                                 j == given -> Color.rgb(255, 218, 214)
                                 else -> null
                             }
-                            piece("${'A' + j})  $o", oPaint, indent = 14f, after = 5f, bg = mark)
+                            piece("${'A' + j})  ${app.dcrux.ui.tests.QuestionFormatter.cleanOption(o)}", oPaint, indent = 14f, after = 5f, bg = mark)
                         } +
                         listOf(
                             piece("Your answer: $yours   ·   Correct: ${'A' + q.answer}" + if (q.topic.isNotBlank()) "   ·   ${q.topic}" else "", verdict, indent = 14f, after = 4f),
