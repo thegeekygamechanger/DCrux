@@ -44,7 +44,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BookmarkAdded
+import androidx.compose.material.icons.rounded.Bookmarks
 import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.IosShare
@@ -89,6 +93,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -98,7 +104,9 @@ import androidx.compose.ui.layout.Layout
 import app.dcrux.Graph
 import app.dcrux.ai.AiRepo
 import app.dcrux.ai.ClaudeException
+import app.dcrux.data.QuestionBank
 import app.dcrux.data.QuizQuestion
+import app.dcrux.data.SavedQuestionSet
 import app.dcrux.mains.MainsStore
 import app.dcrux.ui.components.Confetti
 import androidx.compose.foundation.selection.selectable
@@ -204,6 +212,8 @@ fun TestsTab(settings: Settings) {
     val g = LocalGraph.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     val records by g.db.tests().observeAll().collectAsState(initial = emptyList())
     val all by produceState(emptyList<Pair<Long, TestResult>>(), records) {
         value = withContext(Dispatchers.Default) { records.mapNotNull { r -> decode(g, r)?.let { r.id to it } } }
@@ -245,6 +255,10 @@ fun TestsTab(settings: Settings) {
     }
     var deleteAsk by remember { mutableStateOf<Pair<Long, TestResult>?>(null) }
     var replaceAsk by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var savedSets by remember { mutableStateOf<List<SavedQuestionSet>>(emptyList()) }
+    var showSavedDialog by remember { mutableStateOf(false) }
+    var bankNotice by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) { savedSets = QuestionBank.load(g) }
     val hasKey = remember { g.secure.hasApiKey() || g.hasBuiltInKey }
     val draft by g.mains.draft.collectAsState()
     val evaluation by g.mains.progress.collectAsState()
@@ -420,6 +434,10 @@ fun TestsTab(settings: Settings) {
                     Icon(Icons.Rounded.AutoAwesome, null, Modifier.size(18.dp)); Spacer(Modifier.width(8.dp))
                     Text(if (!hasKey) "Needs an AI key" else if (mains) "Set the questions" else "Generate test")
                 }
+                FilledTonalButton(onClick = { scope.launch { savedSets = QuestionBank.load(g); showSavedDialog = true } }, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Rounded.Bookmarks, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("Saved questions (${savedSets.size})")
+                }
+                bankNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary) }
             }
         }
     }
@@ -520,6 +538,14 @@ fun TestsTab(settings: Settings) {
                                     nav.push(Screen.MainsRun)
                                 } else nav.push(Screen.TestRun(r.title, r.exam, r.difficulty, r.dayKey, reshuffled(r.questions), retakeOf = id))
                             }) { Icon(Icons.Rounded.Replay, "Retake to improve the score", tint = MaterialTheme.colorScheme.primary) }
+                            IconButton(onClick = {
+                                scope.launch {
+                                    val set = QuestionBank.fromResult(r)
+                                    val (updated, _) = QuestionBank.save(g, set)
+                                    savedSets = updated
+                                    bankNotice = "Saved \"${r.title.removeSuffix(" · Mains")}\"."
+                                }
+                            }) { Icon(Icons.Rounded.BookmarkAdd, "Save questions", tint = MaterialTheme.colorScheme.primary) }
                             IconButton(onClick = { deleteAsk = id to r }) { Icon(Icons.Rounded.DeleteOutline, "Delete this result", tint = MaterialTheme.colorScheme.onSurfaceVariant) }
                         }
                     }
@@ -547,6 +573,48 @@ fun TestsTab(settings: Settings) {
             dismissButton = { TextButton(onClick = { replaceAsk = null }) { Text("Keep it") } },
         )
     }
+    if (showSavedDialog) {
+        AlertDialog(
+            onDismissRequest = { showSavedDialog = false },
+            title = { Text("Saved questions (${savedSets.size})") },
+            text = {
+                if (savedSets.isEmpty()) {
+                    Text("No saved question sets yet. Tap Save on any Prelims or Mains test (attempted or unattempted) to keep it here and export as PDF.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                } else {
+                    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        savedSets.forEach { set ->
+                            CruxCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        Tag(if (set.isMains) "Mains" else "Prelims", bg = MaterialTheme.colorScheme.primaryContainer, fg = MaterialTheme.colorScheme.onPrimaryContainer)
+                                        Tag(if (set.attempted) "Attempted" else "Unattempted")
+                                    }
+                                    Text(set.title.removeSuffix(" · Mains"), style = MaterialTheme.typography.titleSmall)
+                                    Text("${set.count} questions · ${set.difficulty} · ${Dates.dateTime(set.savedAt)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        FilledTonalButton(onClick = {
+                                            showSavedDialog = false
+                                            if (set.isMains) startMains {
+                                                g.mains.start(set.title, set.exam, set.difficulty, set.dayKey, set.mains)
+                                                nav.push(Screen.MainsRun)
+                                            } else {
+                                                nav.push(Screen.TestRun(set.title, set.exam, set.difficulty, set.dayKey, reshuffled(set.questions)))
+                                            }
+                                        }) { Text("Start") }
+                                        if (!g.platform.isDesktop) IconButton(onClick = {
+                                            g.platform.shareQuestionsPdf(set)
+                                        }) { Icon(Icons.Rounded.PictureAsPdf, "Export PDF") }
+                                        IconButton(onClick = { scope.launch { savedSets = QuestionBank.delete(g, set.id) } }) { Icon(Icons.Rounded.DeleteOutline, "Delete saved set") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSavedDialog = false }) { Text("Close") } },
+        )
+    }
 }
 
 /** What to say above a result that came from a retake. */
@@ -564,6 +632,8 @@ fun TestRunScreen(screen: Screen.TestRun) {
     val g = LocalGraph.current
     val nav = LocalNav.current
     val scope = rememberCoroutineScope()
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
     val questions = screen.questions
     val answers = remember { mutableStateListOf<Int>().apply { repeat(questions.size) { add(-1) } } }
     val pager = rememberPagerState { questions.size }
@@ -592,8 +662,22 @@ fun TestRunScreen(screen: Screen.TestRun) {
     }
 
     val answered = answers.count { it >= 0 }
+    var savedMark by remember { mutableStateOf(false) }
+    @Suppress("DEPRECATION")
+    val runClip = LocalClipboardManager.current
     Column(Modifier.fillMaxSize().appBackground().statusBarsPadding().navigationBarsPadding()) {
         ScreenBar(screen.title, onBack = { confirmLeave = true }) {
+            IconButton(onClick = {
+                scope.launch {
+                    val set = SavedQuestionSet(kind = "prelims", title = screen.title, exam = screen.exam, difficulty = screen.difficulty, dayKey = screen.dayKey, attempted = false, questions = questions)
+                    QuestionBank.save(g, set)
+                    savedMark = true
+                }
+            }) { Icon(if (savedMark) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd, "Save questions") }
+            if (!g.platform.isDesktop) IconButton(onClick = {
+                val set = SavedQuestionSet(kind = "prelims", title = screen.title, exam = screen.exam, difficulty = screen.difficulty, dayKey = screen.dayKey, attempted = false, questions = questions)
+                g.platform.shareQuestionsPdf(set)
+            }) { Icon(Icons.Rounded.PictureAsPdf, "Export PDF") }
             Tag("%d:%02d".format(seconds / 60, seconds % 60))
             Spacer(Modifier.width(8.dp))
         }
@@ -685,9 +769,23 @@ fun TestReviewScreen(screen: Screen.TestReview) {
     // The PDF is made from the stored result, so it is offered only when that is what is on screen.
     val canPdf = screen.shown == null && !g.platform.isDesktop
     val celebrate = fresh && r != null && r.stars >= 4
+    var savedMark by remember { mutableStateOf(false) }
+    val rvScope = rememberCoroutineScope()
+    @Suppress("DEPRECATION")
+    val rvClip = LocalClipboardManager.current
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().appBackground().statusBarsPadding()) {
         ScreenBar("Result", onBack = { nav.pop() }) {
+            if (r != null) {
+                IconButton(onClick = {
+                    rvScope.launch {
+                        val set = QuestionBank.fromResult(r)
+                        QuestionBank.save(g, set)
+                        rvClip.setText(AnnotatedString(QuestionBank.exportJson(set)))
+                        savedMark = true
+                    }
+                }) { Icon(if (savedMark) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd, "Save questions") }
+            }
             if (canPdf) {
                 IconButton(onClick = { nav.push(Screen.PdfPreview(id)) }) { Icon(Icons.Rounded.PictureAsPdf, "View as PDF") }
                 IconButton(onClick = { g.platform.sharePdf(id) }) { Icon(Icons.Rounded.IosShare, "Share PDF") }

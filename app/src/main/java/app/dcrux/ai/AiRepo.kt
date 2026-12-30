@@ -347,13 +347,41 @@ class AiRepo(private val g: Graph) {
      * that day). With a subject, every question is on that subject: from the week's news where it touches the
      * subject, and from the subject's standard syllabus for the rest (those say so as their source).
      */
+    private fun tokens(s: String): Set<String> = s.lowercase()
+        .replace(Regex("[^a-z0-9\\s]"), " ")
+        .split(Regex("\\s+"))
+        .filter { it.length >= 3 && it !in STOP_WORDS }
+        .toSet()
+
+    private fun isTooSimilar(a: String, b: String): Boolean {
+        val na = a.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+        val nb = b.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+        if (na == nb) return true
+        val ta = tokens(a); val tb = tokens(b)
+        if (ta.isEmpty() || tb.isEmpty()) return false
+        val inter = ta.intersect(tb).size
+        val union = ta.union(tb).size
+        return union > 0 && inter.toDouble() / union.toDouble() >= 0.55
+    }
+
+    private fun filterUnique(candidates: List<String>, existing: List<String>): List<Boolean> {
+        val seen = existing.toMutableList()
+        return candidates.map { q ->
+            val dup = seen.any { isTooSimilar(q, it) }
+            if (!dup) seen += q
+            !dup
+        }
+    }
+
     suspend fun generateQuiz(day: String, exam: String, difficulty: String, count: Int, subject: String = ""): List<QuizQuestion> {
         val s = g.prefs.get()
         val bySubject = subject.isNotBlank()
-        val (news, videos) = if (bySubject) weekOfItems(s) else {
+        val (rawNews, rawVideos) = if (bySubject) weekOfItems(s) else {
             val from = Dates.dayStart(day)
             g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 40) to g.db.videos().summarisedBetween(from, from + 86_400_000L).take(3)
         }
+        val news = rawNews.shuffled()
+        val videos = rawVideos.shuffled()
         if (!bySubject && news.size + videos.size < 3) throw IllegalStateException("Not enough synced news for ${Dates.prettyDay(day)} yet. Refresh and try again.")
         val style = when (difficulty) {
             "Easy" -> "Direct, single-fact questions a first-time reader of the news could answer."
@@ -361,9 +389,11 @@ class AiRepo(private val g: Graph) {
                 "close distractors, and links between the news and the static syllabus."
             else -> "Application level: connect the news to its syllabus concept; some two-statement questions."
         }
-        val user = buildString {
-            append("Create ").append(count).append(" multiple-choice questions for the ").append(exam).append(" exam. Difficulty: ").append(difficulty).append(". ").append(style).append('\n')
+        val prior = app.dcrux.data.QuestionBank.allStems(g, mains = false, limit = 100)
+        fun buildPrompt(need: Int, avoid: List<String>): String = buildString {
+            append("Create ").append(need).append(" UNIQUE multiple-choice questions for the ").append(exam).append(" exam. Difficulty: ").append(difficulty).append(". ").append(style).append('\n')
             append("Rules:\n")
+            append("- UNIQUENESS (STRICT): Every question MUST test a completely different concept, fact, article, or news item. Never repeat, rephrase, or generate variations of previously asked questions listed below.\n")
             if (bySubject) {
                 append("- Subject: ").append(subject).append(". Every question belongs to this subject, as this exam's syllabus draws it.\n")
                 append("- Where an item below falls within the subject, anchor a question to it and put that item's id in source_id. Use the items for about half the questions when enough of them fit; never bend an item that does not belong to the subject.\n")
@@ -374,7 +404,12 @@ class AiRepo(private val g: Graph) {
             append("- Exactly 4 options, exactly one correct; answer_index is 0-3. Spread the correct option across positions.\n")
             append("- explanation: 2-3 sentences on why the answer is right. topic: the syllabus area in a few words.\n")
             append("- relevance: a whole number 0-100 for how much this question's theme matters for ").append(exam).append(". ").append(Q_SCORING).append("\n")
-            append("- Write in ").append(s.language).append(".\n\nItems:\n")
+            append("- Write in ").append(s.language).append(".\n")
+            if (avoid.isNotEmpty()) {
+                append("\nPreviously asked questions (DO NOT repeat or make similar questions):\n")
+                avoid.take(45).forEach { q -> append("- ").append(q.replace('\n', ' ').take(110)).append('\n') }
+            }
+            append("\nItems:\n")
             news.forEach { n ->
                 append("id: ").append(n.id).append("\nsource: ").append(Sources.byId(s, n.sourceId)?.name ?: n.sourceId)
                 append("\nheadline: ").append(n.title)
@@ -386,15 +421,12 @@ class AiRepo(private val g: Graph) {
                 append("\nsnippet: ").append((v.detailed ?: v.summary).orEmpty().take(1200)).append("\n\n")
             }
         }
-        val out = withModel(FAST_ORDER) { apiKey, model ->
-            decode<QuizOut>(g.claude.complete(apiKey, model, SYSTEM, user, schema(QUIZ_SCHEMA), effort = "low", maxTokens = 16000).text)
-        }
         val byId = news.associateBy { it.id }
         val vById = videos.associateBy { it.id }
-        val questions = out.questions.filter { it.options.size == 4 && it.answer_index in 0..3 && it.question.isNotBlank() }.map { q ->
+        fun mapItem(q: QuizItem): QuizQuestion {
             val n: NewsItem? = byId[q.source_id]
             val v: Video? = vById[q.source_id]
-            QuizQuestion(
+            return QuizQuestion(
                 q = q.question.trim(), options = q.options.map { it.trim() }, answer = q.answer_index,
                 explanation = q.explanation.trim(), sourceId = q.source_id,
                 sourceTitle = n?.title ?: v?.title ?: if (bySubject) "Standard syllabus · $subject" else "",
@@ -402,6 +434,26 @@ class AiRepo(private val g: Graph) {
                 relevance = q.relevance.coerceIn(-1, 100),
             )
         }
+        val out = withModel(FAST_ORDER) { apiKey, model ->
+            decode<QuizOut>(g.claude.complete(apiKey, model, SYSTEM, buildPrompt(count, prior), schema(QUIZ_SCHEMA), effort = "low", maxTokens = 16000).text)
+        }
+        val firstValid = out.questions.filter { it.options.size == 4 && it.answer_index in 0..3 && it.question.isNotBlank() }.map(::mapItem)
+        val flags = filterUnique(firstValid.map { it.q }, prior)
+        val accepted = firstValid.filterIndexed { i, _ -> flags[i] }.toMutableList()
+        if (accepted.size < count) {
+            val need = count - accepted.size
+            val avoidNow = accepted.map { it.q } + prior
+            val extra = runCatching {
+                withModel(FAST_ORDER) { apiKey, model ->
+                    decode<QuizOut>(g.claude.complete(apiKey, model, SYSTEM, buildPrompt(need, avoidNow), schema(QUIZ_SCHEMA), effort = "low", maxTokens = 10000).text)
+                }
+            }.getOrNull()?.questions.orEmpty()
+                .filter { it.options.size == 4 && it.answer_index in 0..3 && it.question.isNotBlank() }
+                .map(::mapItem)
+            val extraFlags = filterUnique(extra.map { it.q }, avoidNow)
+            accepted += extra.filterIndexed { i, _ -> extraFlags[i] }
+        }
+        val questions = accepted.ifEmpty { firstValid }
         if (questions.isEmpty()) throw ClaudeException(ClaudeException.Kind.PARSE, "no questions")
         return questions.take(count)
     }
@@ -422,7 +474,7 @@ class AiRepo(private val g: Graph) {
     suspend fun generateMains(day: String, exam: String, difficulty: String, count: Int, marks: Int, subject: String = ""): List<MainsQuestion> {
         val s = g.prefs.get()
         val bySubject = subject.isNotBlank()
-        val news = if (bySubject) weekOfItems(s).first.take(40) else g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 40)
+        val news = (if (bySubject) weekOfItems(s).first.take(40) else g.db.news().forDay(day, Sources.enabled(s).map { it.id }, 40)).shuffled()
         if (!bySubject && news.size < 3) throw IllegalStateException("Not enough synced news for ${Dates.prettyDay(day)} yet. Pull down on Crux to sync and try again.")
         val words = wordsFor(marks)
         val style = when (difficulty) {
@@ -430,10 +482,12 @@ class AiRepo(private val g: Graph) {
             "Hard" -> "Demanding: \"Critically examine\", \"Analyse\" or \"To what extent\", needing more than one dimension and a balanced judgement."
             else -> "Standard exam level: \"Discuss\", \"Examine\" or \"Comment\", with a clear issue and its implications."
         }
-        val user = buildString {
-            append("Write ").append(count).append(" descriptive (Mains) questions for the ").append(exam).append(" exam, each for ").append(marks)
+        val prior = app.dcrux.data.QuestionBank.allStems(g, mains = true, limit = 80)
+        fun buildPrompt(need: Int, avoid: List<String>): String = buildString {
+            append("Write ").append(need).append(" UNIQUE descriptive (Mains) questions for the ").append(exam).append(" exam, each for ").append(marks)
             append(" marks with a limit of ").append(words).append(" words. Difficulty: ").append(difficulty).append(". ").append(style).append('\n')
             append("Rules:\n")
+            append("- UNIQUENESS (STRICT): Every question MUST test a completely different theme, angle, or syllabus concept. Never repeat, rephrase, or generate variations of previously asked questions listed below.\n")
             if (bySubject) {
                 append("- Subject: ").append(subject).append(". Every question tests this subject, as this exam's Mains syllabus draws it.\n")
                 append("- Where an item below falls within the subject, let a question grow from it and put that item's id in source_id. Otherwise set the question on a core theme of the subject's standard syllabus, of the kind this exam asks, and put the word syllabus in source_id. Never bend an item that does not belong to the subject.\n")
@@ -446,7 +500,12 @@ class AiRepo(private val g: Graph) {
             append("- One directive word per question. demand: one line saying exactly what that directive requires here (for example \"Give both sides and reach a reasoned view\").\n")
             append("- paper: the paper of this exam's Mains it belongs to (for UPSC CSE: GS1, GS2, GS3 or GS4; otherwise that exam's own paper name). topic: the syllabus area in a few words.\n")
             append("- relevance: a whole number 0-100 for how much this theme matters for ").append(exam).append(" Mains. ").append(Q_SCORING).append('\n')
-            append("- Write in ").append(s.language).append(".\n\nItems:\n")
+            append("- Write in ").append(s.language).append(".\n")
+            if (avoid.isNotEmpty()) {
+                append("\nPreviously asked questions (DO NOT repeat or make similar questions):\n")
+                avoid.take(40).forEach { q -> append("- ").append(q.replace('\n', ' ').take(120)).append('\n') }
+            }
+            append("\nItems:\n")
             news.forEach { n ->
                 append("id: ").append(n.id).append("\nsource: ").append(Sources.byId(s, n.sourceId)?.name ?: n.sourceId)
                 append("\nheadline: ").append(n.title)
@@ -454,19 +513,36 @@ class AiRepo(private val g: Graph) {
                 append("\n\n")
             }
         }
-        val out = withModel(FAST_ORDER) { apiKey, model ->
-            decode<MainsOut>(g.claude.complete(apiKey, model, SYSTEM, user, schema(MAINS_Q_SCHEMA), effort = "low", maxTokens = 8000).text)
-        }
         val byId = news.associateBy { it.id }
-        val questions = out.questions.filter { it.question.isNotBlank() }.map { q ->
+        fun mapItem(q: MainsItem): MainsQuestion {
             val n = byId[q.source_id]
-            MainsQuestion(
+            return MainsQuestion(
                 q = q.question.trim(), marks = marks, words = words, topic = q.topic.trim(), paper = q.paper.trim(), demand = q.demand.trim(),
                 relevance = q.relevance.coerceIn(-1, 100), sourceId = q.source_id,
                 sourceTitle = n?.title ?: if (bySubject) "Standard syllabus · $subject" else "", sourceLink = n?.link.orEmpty(),
                 context = n?.let { listOf(it.title, it.snippet).filter { t -> t.isNotBlank() }.joinToString(". ").take(600) }.orEmpty(),
             )
         }
+        val out = withModel(FAST_ORDER) { apiKey, model ->
+            decode<MainsOut>(g.claude.complete(apiKey, model, SYSTEM, buildPrompt(count, prior), schema(MAINS_Q_SCHEMA), effort = "low", maxTokens = 8000).text)
+        }
+        val firstValid = out.questions.filter { it.question.isNotBlank() }.map(::mapItem)
+        val flags = filterUnique(firstValid.map { it.q }, prior)
+        val accepted = firstValid.filterIndexed { i, _ -> flags[i] }.toMutableList()
+        if (accepted.size < count) {
+            val need = count - accepted.size
+            val avoidNow = accepted.map { it.q } + prior
+            val extra = runCatching {
+                withModel(FAST_ORDER) { apiKey, model ->
+                    decode<MainsOut>(g.claude.complete(apiKey, model, SYSTEM, buildPrompt(need, avoidNow), schema(MAINS_Q_SCHEMA), effort = "low", maxTokens = 6000).text)
+                }
+            }.getOrNull()?.questions.orEmpty()
+                .filter { it.question.isNotBlank() }
+                .map(::mapItem)
+            val extraFlags = filterUnique(extra.map { it.q }, avoidNow)
+            accepted += extra.filterIndexed { i, _ -> extraFlags[i] }
+        }
+        val questions = accepted.ifEmpty { firstValid }
         if (questions.isEmpty()) throw ClaudeException(ClaudeException.Kind.PARSE, "no questions")
         return questions.take(count)
     }
@@ -775,6 +851,13 @@ class AiRepo(private val g: Graph) {
         val AUTO_ORDER = listOf("claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-5-5")
         /** Fast order for Prelims/Mains question set generation so sets finish in seconds. */
         val FAST_ORDER = listOf("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
+        private val STOP_WORDS = setOf(
+            "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "been", "not", "which",
+            "following", "statements", "statement", "consider", "correct", "above", "below", "about", "into", "their", "what",
+            "who", "how", "why", "when", "where", "respect", "context", "reference", "regarding", "one", "two", "three",
+            "india", "indian", "discuss", "explain", "examine", "analyse", "analyze", "comment", "evaluate", "critically",
+            "marks", "words", "write", "only", "both", "neither", "none", "all",
+        )
 
         /**
          * One rubric for every score in the app, so 70 means the same thing on a video and on a headline.

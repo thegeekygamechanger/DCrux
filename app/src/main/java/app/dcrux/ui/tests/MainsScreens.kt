@@ -31,6 +31,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BookmarkAdded
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -77,6 +80,8 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -167,8 +172,23 @@ fun MainsRunScreen() {
     }
 
     val answered = d.pages.count { it.isNotEmpty() }
+    var savedMark by remember { mutableStateOf(false) }
+    @Suppress("DEPRECATION")
+    val mClip = LocalClipboardManager.current
     Column(Modifier.fillMaxSize().appBackground().statusBarsPadding().navigationBarsPadding()) {
-        ScreenBar(d.title, onBack = { if (evaluating) nav.pop() else confirmLeave = true })
+        ScreenBar(d.title, onBack = { if (evaluating) nav.pop() else confirmLeave = true }) {
+            IconButton(onClick = {
+                scope.launch {
+                    val set = app.dcrux.data.SavedQuestionSet(kind = "mains", title = d.title, exam = d.exam, difficulty = d.difficulty, dayKey = d.dayKey, attempted = false, mains = d.questions)
+                    app.dcrux.data.QuestionBank.save(g, set)
+                    savedMark = true
+                }
+            }) { Icon(if (savedMark) Icons.Rounded.BookmarkAdded else Icons.Rounded.BookmarkAdd, "Save questions") }
+            if (!g.platform.isDesktop) IconButton(onClick = {
+                val set = app.dcrux.data.SavedQuestionSet(kind = "mains", title = d.title, exam = d.exam, difficulty = d.difficulty, dayKey = d.dayKey, attempted = false, mains = d.questions)
+                g.platform.shareQuestionsPdf(set)
+            }) { Icon(Icons.Rounded.PictureAsPdf, "Export PDF") }
+        }
         Text(
             "$answered of ${d.questions.size} answers photographed · ${d.difficulty}", Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
             style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,

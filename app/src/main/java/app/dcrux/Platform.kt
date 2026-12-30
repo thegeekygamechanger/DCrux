@@ -84,6 +84,7 @@ interface Platform {
 
     /** Hands a freshly made PDF of a result to another app; it is never stored by DCrux. */
     fun sharePdf(testId: Long)
+    fun shareQuestionsPdf(set: app.dcrux.data.SavedQuestionSet) {}
 
     /** The pages of a result's PDF as pictures, made in memory for the in-app viewer. */
     suspend fun pdfPages(result: TestResult): List<ImageBitmap>

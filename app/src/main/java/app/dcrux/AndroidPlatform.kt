@@ -259,6 +259,7 @@ class AndroidPlatform(private val app: Application) : Platform {
     }
 
     override fun sharePdf(testId: Long) = PdfShareProvider.share(activity.get() ?: app, testId)
+    override fun shareQuestionsPdf(set: app.dcrux.data.SavedQuestionSet) = PdfShareProvider.shareQuestions(activity.get() ?: app, set)
 
     override suspend fun pdfPages(result: TestResult): List<ImageBitmap> = withContext(Dispatchers.Default) {
         ResultPdf.bitmaps(app, result).map { it.asImageBitmap() }

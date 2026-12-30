@@ -96,6 +96,7 @@ object ResultPdf {
             list.forEach(::place)
         }
 
+        val questionsOnly = r.attempts == 0
         // Header band on the first page.
         pages.last() += { c ->
             val band = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -107,22 +108,32 @@ object ResultPdf {
             }
             c.drawRect(0f, 0f, W.toFloat(), 130f, band)
             c.drawText("DCrux", M, 52f, paint(f.head, 30f, Color.WHITE))
-            c.drawText(if (r.isMains) "Mains answer evaluation" else "Daily current affairs test", M, 74f, paint(f.regular, 12f, Color.WHITE))
-            val score = r.scoreText.replace("/", " / ")
-            val scorePaint = paint(f.head, 34f, Color.WHITE)
-            c.drawText(score, W - M - scorePaint.measureText(score), 60f, scorePaint)
-            val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-            for (i in 0 until 5) {
-                starPaint.color = if (i < r.stars) Color.rgb(255, 226, 122) else Color.argb(90, 255, 255, 255)
-                c.drawPath(star(W - M - 110f + i * 24f, 88f, 10f), starPaint)
+            c.drawText(
+                if (questionsOnly) (if (r.isMains) "Mains question set" else "Prelims question set")
+                else (if (r.isMains) "Mains answer evaluation" else "Daily current affairs test"),
+                M, 74f, paint(f.regular, 12f, Color.WHITE),
+            )
+            if (questionsOnly) {
+                val badge = "${if (r.isMains) r.mains.size else r.questions.size} Qs"
+                val bp = paint(f.head, 28f, Color.WHITE)
+                c.drawText(badge, W - M - bp.measureText(badge), 62f, bp)
+            } else {
+                val score = r.scoreText.replace("/", " / ")
+                val scorePaint = paint(f.head, 34f, Color.WHITE)
+                c.drawText(score, W - M - scorePaint.measureText(score), 60f, scorePaint)
+                val starPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+                for (i in 0 until 5) {
+                    starPaint.color = if (i < r.stars) Color.rgb(255, 226, 122) else Color.argb(90, 255, 255, 255)
+                    c.drawPath(star(W - M - 110f + i * 24f, 88f, 10f), starPaint)
+                }
             }
         }
         y = 150f
         text(r.title, paint(f.head, 18f, ink), after = 4f)
         val pct = r.percent
         text(
-            "${r.exam}  ·  ${r.difficulty}  ·  News of ${Dates.prettyDay(r.dayKey)}  ·  Taken ${Dates.dateTime(r.takenAt)}  ·  " +
-                "$pct%  ·  ${r.durationSec / 60} min ${r.durationSec % 60} s",
+            if (questionsOnly) "${r.exam}  ·  ${r.difficulty}  ·  News of ${Dates.prettyDay(r.dayKey)}  ·  Saved ${Dates.dateTime(r.takenAt)}"
+            else "${r.exam}  ·  ${r.difficulty}  ·  News of ${Dates.prettyDay(r.dayKey)}  ·  Taken ${Dates.dateTime(r.takenAt)}  ·  $pct%  ·  ${r.durationSec / 60} min ${r.durationSec % 60} s",
             paint(f.regular, 10f, soft), after = 16f,
         )
 
@@ -137,7 +148,9 @@ object ResultPdf {
                 piece("Q${i + 1}.  ${q.q}", qPaint, after = 4f),
                 piece(listOf("${q.marks} marks", "${q.words} words", q.paper, q.topic, if (q.relevance >= 0) "relevance ${q.relevance}/100" else "").filter { it.isNotBlank() }.joinToString("  ·  "), ePaint, after = 6f),
             ))
-            if (e == null) {
+            if (questionsOnly) {
+                if (q.demand.isNotBlank()) text("What it asks: ${q.demand}", oPaint, indent = 14f, after = 8f)
+            } else if (e == null) {
                 text("${a.note.ifBlank { "Not attempted" }}. 0 of ${q.marks} marks.", oPaint, indent = 14f, after = 10f)
             } else {
                 val took = if (a.seconds > 0) "   ·   written in ${a.seconds / 60} min ${a.seconds % 60} s" else ""
@@ -186,26 +199,45 @@ object ResultPdf {
             y += 14f
         }
         r.questions.forEachIndexed { i, q ->
-            val given = r.answers.getOrElse(i) { -1 }
-            val yours = if (given in q.options.indices) "${'A' + given}" else "not answered"
-            val verdict = paint(f.semi, 10f, if (given == q.answer) Color.rgb(0, 110, 60) else Color.rgb(170, 30, 30))
-            block(
-                listOf(piece("Q${i + 1}.  ${q.q}", qPaint, after = 6f)) +
-                    q.options.mapIndexed { j, o ->
-                        val mark = when {
-                            j == q.answer -> Color.rgb(205, 242, 219)
-                            j == given -> Color.rgb(255, 218, 214)
-                            else -> null
-                        }
-                        piece("${'A' + j})  $o", oPaint, indent = 14f, after = 5f, bg = mark)
-                    } +
-                    listOf(
-                        piece("Your answer: $yours   ·   Correct: ${'A' + q.answer}" + if (q.topic.isNotBlank()) "   ·   ${q.topic}" else "", verdict, indent = 14f, after = 4f),
-                        piece(q.explanation, ePaint, indent = 14f, after = 3f),
-                        piece(if (q.sourceTitle.isNotBlank()) "Source: ${q.sourceTitle}" else "", ePaint, indent = 14f, after = 3f),
-                    )
-            )
+            if (questionsOnly) {
+                block(
+                    listOf(piece("Q${i + 1}.  ${q.q}", qPaint, after = 6f)) +
+                        q.options.mapIndexed { j, o -> piece("${'A' + j})  $o", oPaint, indent = 14f, after = 4f) } +
+                        listOf(
+                            piece(listOf(q.topic, if (q.relevance >= 0) "Relevance ${q.relevance}/100" else "").filter { it.isNotBlank() }.joinToString("  ·  "), ePaint, indent = 14f, after = 3f),
+                        )
+                )
+            } else {
+                val given = r.answers.getOrElse(i) { -1 }
+                val yours = if (given in q.options.indices) "${'A' + given}" else "not answered"
+                val verdict = paint(f.semi, 10f, if (given == q.answer) Color.rgb(0, 110, 60) else Color.rgb(170, 30, 30))
+                block(
+                    listOf(piece("Q${i + 1}.  ${q.q}", qPaint, after = 6f)) +
+                        q.options.mapIndexed { j, o ->
+                            val mark = when {
+                                j == q.answer -> Color.rgb(205, 242, 219)
+                                j == given -> Color.rgb(255, 218, 214)
+                                else -> null
+                            }
+                            piece("${'A' + j})  $o", oPaint, indent = 14f, after = 5f, bg = mark)
+                        } +
+                        listOf(
+                            piece("Your answer: $yours   ·   Correct: ${'A' + q.answer}" + if (q.topic.isNotBlank()) "   ·   ${q.topic}" else "", verdict, indent = 14f, after = 4f),
+                            piece(q.explanation, ePaint, indent = 14f, after = 3f),
+                            piece(if (q.sourceTitle.isNotBlank()) "Source: ${q.sourceTitle}" else "", ePaint, indent = 14f, after = 3f),
+                        )
+                )
+            }
             y += 12f
+        }
+        if (questionsOnly && r.questions.isNotEmpty()) {
+            y += 8f
+            text("Answer key", hPaint, after = 6f)
+            r.questions.forEachIndexed { i, q ->
+                block(listOf(
+                    piece("Q${i + 1}: ${'A' + q.answer}" + if (q.explanation.isNotBlank()) "  —  ${q.explanation}" else "", ePaint, indent = 8f, after = 4f),
+                ))
+            }
         }
 
         val total = pages.size
